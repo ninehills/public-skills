@@ -32,6 +32,17 @@ templates.py          gen.py
 - gen.py never imports templates.py and vice versa
 - templates.py outputs JSON for agent consumption, not for piping to gen.py
 
+## Provider boundary
+
+`gen.py` keeps OpenAI/Codex as the default path. Atlas is an explicit optional
+provider selected with `--provider atlas` and is limited to text-to-image.
+
+Before an Atlas submission, the script fetches the live model catalog and its
+referenced schema, validates the request, and prints the current unit price.
+Without `--yes`, it exits before any generation POST. With confirmation it sends
+exactly one POST, never retries that POST, and uses bounded GET retries only for
+prediction polling and output download.
+
 ## What NOT to do
 
 Do NOT re-add `--template` or `--optimize` flags to gen.py. Do NOT add
