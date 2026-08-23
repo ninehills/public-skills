@@ -1,6 +1,6 @@
 ---
 name: gpt-image-gen
-description: "生图 / 生成图片 / 画图 — 用 OpenAI gpt-image-2 生成图像。支持文生图、参考图生图 (img2img)、蒙版修补 (inpainting)。当用户要求用 GPT 画图、OpenAI 生图、gpt-image-2、文+图生图、参考图片生成、img2img、inpainting 时必加载此技能。Auth 自动继承 OPENAI_API_KEY / Codex OAuth (Pi/Codex) / .env / config.yaml。"
+description: "生图 / 生成图片 / 画图 — 用 OpenAI gpt-image-2 生成图像，也可显式选择 Atlas Cloud。支持文生图、参考图生图 (img2img)、蒙版修补 (inpainting)。当用户要求用 GPT 画图、OpenAI 生图、Atlas 生图、gpt-image-2、文+图生图、参考图片生成、img2img、inpainting 时必加载此技能。"
 version: 2.0.0
 author: Hermes Agent
 license: MIT
@@ -17,15 +17,18 @@ metadata:
 
 # GPT Image Gen
 
-调用 OpenAI `gpt-image-2` 模型生图。单一脚本覆盖三种模式：
+默认调用 OpenAI `gpt-image-2`，也可显式选择 Atlas Cloud 的同模型文生图路由。单一脚本覆盖以下模式：
 
 | 模式 | 触发条件 | 后端 |
 |------|---------|---------|
 | 文生图 | 仅 `-p` | API key → `images.generate` / Codex OAuth → Responses API |
 | 参考图编辑 | `-p` + `-i` | API key → `images.edit` / Codex OAuth → Responses API (input_image) |
 | 蒙版修补 | `-p` + `-i` + `-m` | 仅 API key → `images.edit`；Codex 不支持 |
+| Atlas 文生图 | `--provider atlas` + `-p` | 实时目录/schema/价格预检 → 一次生成 POST → 有界 GET 轮询 |
 
 **Auth 自动选择：** 检测到 JWT token (eyJ...) 时走 Codex Responses API (`chatgpt.com/backend-api/codex`)，否则走标准 OpenAI REST API (`api.openai.com`)。
+
+Atlas 不是默认后端。只有显式传入 `--provider atlas` 时才读取 `ATLASCLOUD_API_KEY`；每次先展示实时预检计划，且必须追加 `--yes` 才会发送一次付费生成请求。生成 POST 不自动重试，只有预测查询和结果下载 GET 使用有界退避。
 
 ## 触发条件（几乎任何生图请求都应加载此技能）
 
@@ -60,6 +63,8 @@ pip install openai python-dotenv
 6. `config.yaml` → `image_gen.openai.api_key`
 7. `--api-key` 手动传入
 
+Atlas 模式只使用 `ATLASCLOUD_API_KEY`（或 `--api-key`），不会复用 OpenAI/Codex 凭据。
+
 **⚠️ Codex token 限制：** Codex OAuth token/pi auth token 只能认证 `chatgpt.com/backend-api/codex`，**不能**直连 `api.openai.com`。如果 auth 解析落到 Codex token（优先级 4-5），脚本会拿它当标准 API key 去打 `api.openai.com/v1/images/*`，返回 **401 Missing scopes: api.model.images.request**。文生图请用 Hermes 内置 `image_generate` 工具（走 Codex backend）；img2img / inpainting（`images.edit`）必须有真正的 `OPENAI_API_KEY`。详见 `references/auth-pitfalls.md`。
 
 ## 用法
@@ -72,6 +77,20 @@ python3 scripts/gen.py -p "a cat astronaut on the moon" --quality high
 # 多张
 python3 scripts/gen.py -p "..." -n 4
 ```
+
+### Atlas 文生图（可选）
+
+```bash
+export ATLASCLOUD_API_KEY="..."
+
+# 只读预检：展示实时模型、参数和单位价格，不发送生成 POST
+python3 scripts/gen.py --provider atlas -p "a cat astronaut" --quality medium
+
+# 确认计划后，发送一次生成 POST；后续只用 GET 查询结果
+python3 scripts/gen.py --provider atlas -p "a cat astronaut" --quality medium --yes
+```
+
+Atlas 路径当前仅支持文生图、`-n 1` 和 `png/jpeg`，不支持 `-i`、`-m`、`webp`。默认模型为 `openai/gpt-image-2/text-to-image`，可通过 `--model` 或 `ATLASCLOUD_IMAGE_MODEL` 覆盖；覆盖值仍需在实时目录中唯一且可见。
 
 ### 参考图编辑（img2img）
 
@@ -128,7 +147,8 @@ Agent 加载 skill 后，需按需读取 `references/templates.md` 全文或定�
 | `--mask` | `-m` | path | — | Alpha 通道蒙版 PNG（需配合 `-i`） |
 | `--output` | `-f` | path | 自动命名 | 输出文件路径 |
 | `--n` | `-n` | int | 1 | 生成张数 |
-| `--model` | | str | `gpt-image-2` | 模型 ID |
+| `--provider` | | literal | `openai` | `openai` / `atlas` |
+| `--model` | | str | 随 provider | OpenAI: `gpt-image-2`；Atlas: `openai/gpt-image-2/text-to-image` |
 | `--quality` | `-q` | literal | `high` | 见下方质量策略 |
 | `--size` | `-s` | literal | `1024x1024` | 见下方尺寸表 |
 | `--format` | | literal | `png` | `png` / `jpeg` / `webp` |
@@ -137,6 +157,7 @@ Agent 加载 skill 后，需按需读取 `references/templates.md` 全文或定�
 | `--background` | | literal | — | `opaque` / `auto` |
 | `--input-fidelity` | | literal | — | `low` / `high`（gpt-image-2 自动剔除） |
 | `--api-key` | | str | 自动解析 | 手动指定 API key |
+| `--yes` | | flag | — | 确认 Atlas 实时价格计划并发送一次付费请求 |
 | `--json` | | flag | — | JSON 格式输出 |
 | `--verbose` | `-v` | flag | — | 详细日志 |
 
@@ -179,7 +200,7 @@ Agent 加载 skill 后，需按需读取 `references/templates.md` 全文或定�
 |----|------|------|
 | 0 | 成功 | 输出路径到 stdout |
 | 1 | API 错误 | 检查 moderation/rate-limit/content-policy 返回信息 |
-| 2 | 参数错误 | 缺少 API key、mask 无 image、n<1 等 |
+| 2 | 参数/确认错误 | 缺少 API key、mask 无 image、n<1，或 Atlas 尚未传 `--yes` |
 
 ## 注意事项
 
@@ -187,6 +208,8 @@ Agent 加载 skill 后，需按需读取 `references/templates.md` 全文或定�
 - `--input-fidelity` 在 gpt-image-2 上会自动剔除（模型拒绝该参数）
 - `--moderation` 仅适用于 `images.generate`，`images.edit` 路径自动剔除
 - Codex backend 不支持 `--mask` 蒙版修补、不支持 `-n` 多张
+- Atlas provider 当前只支持文生图、单张和 `png/jpeg`；OpenAI 仍是默认 provider
+- Atlas 每次生成前实时读取模型目录、schema 和单位价格；生成 POST 不自动重试
 - 编辑端点对真人照片有严格内容策略，可能返回 400
 - 复杂 prompt 可能耗时 2 分钟以上
 - 需要 OpenAI Organization Verification（标准 API key）；Codex OAuth 无需

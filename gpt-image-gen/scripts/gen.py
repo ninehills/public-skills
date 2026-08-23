@@ -31,10 +31,13 @@ import logging
 import os
 import re
 import sys
+import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
+from urllib import error as url_error
 from urllib import request as url_request
+from urllib.parse import urlparse
 
 # ──────────────────────────────────────────────
 # Logging — quiet by default unless --verbose
@@ -46,6 +49,11 @@ logger = logging.getLogger("gpt-image")
 # Constants
 # ──────────────────────────────────────────────
 API_MODEL = "gpt-image-2"
+ATLAS_API_MODEL = "openai/gpt-image-2/text-to-image"
+ATLAS_API_BASE_URL = "https://api.atlascloud.ai/api/v1"
+ATLAS_CATALOG_URL = f"{ATLAS_API_BASE_URL}/models"
+ATLAS_SUCCESS_STATUSES = {"completed", "succeeded", "success"}
+ATLAS_FAILURE_STATUSES = {"failed", "canceled", "cancelled", "error"}
 
 QUALITIES = {"auto", "low", "medium", "high"}
 DEFAULT_QUALITY = "high"
@@ -72,6 +80,295 @@ MAX_RATIO = 3.0
 
 HERMES_HOME = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes"))
 CACHE_DIR = HERMES_HOME / "cache" / "images"
+
+
+class AtlasConfirmationRequired(RuntimeError):
+    """Raised after a live preflight when a billable Atlas submit is unconfirmed."""
+
+
+def _walk_json(value: Any) -> List[Dict[str, Any]]:
+    """Return every object nested in a JSON-compatible value."""
+    found: List[Dict[str, Any]] = []
+    if isinstance(value, dict):
+        found.append(value)
+        for child in value.values():
+            found.extend(_walk_json(child))
+    elif isinstance(value, list):
+        for child in value:
+            found.extend(_walk_json(child))
+    return found
+
+
+def _find_atlas_model(catalog: Dict[str, Any], model: str) -> Dict[str, Any]:
+    """Find one exact, console-visible Atlas model in the live catalog."""
+    matches = []
+    for entry in _walk_json(catalog):
+        model_id = entry.get("model") or entry.get("model_id") or entry.get("id")
+        if model_id == model and entry.get("display_console") is True:
+            matches.append(entry)
+    if len(matches) != 1:
+        raise ValueError(f"Atlas model is unavailable or ambiguous: {model}")
+    return matches[0]
+
+
+def _atlas_unit_price(model_entry: Dict[str, Any]) -> str:
+    """Read the current base unit price without assuming one catalog shape."""
+    price = model_entry.get("price") or model_entry.get("pricing")
+    if isinstance(price, dict):
+        actual = price.get("actual")
+        if isinstance(actual, dict) and actual.get("base_price") is not None:
+            return str(actual["base_price"])
+        for key in ("base_price", "unit_price", "price"):
+            if price.get(key) is not None:
+                return str(price[key])
+    return "unknown"
+
+
+def _atlas_response_ok(payload: Dict[str, Any]) -> bool:
+    """Accept Atlas' numeric and string success codes."""
+    return str(payload.get("code")) == "200"
+
+
+def _atlas_get_json(
+    url: str,
+    *,
+    headers: Optional[Dict[str, str]] = None,
+    attempts: int = 4,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Dict[str, Any]:
+    """GET JSON with bounded exponential retry; generation POSTs never use this."""
+    request_headers = {
+        "Accept": "application/json",
+        "User-Agent": "gpt-image-gen/atlas-provider",
+        **(headers or {}),
+    }
+    last_error: Optional[Exception] = None
+    for attempt in range(attempts):
+        try:
+            req = url_request.Request(url, headers=request_headers, method="GET")
+            with url_request.urlopen(req, timeout=60) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("Expected a JSON object")
+            return payload
+        except (OSError, ValueError, url_error.URLError) as exc:
+            last_error = exc
+            if attempt + 1 >= attempts:
+                break
+            sleep_fn(float(2**attempt))
+    raise RuntimeError(f"Atlas GET failed after {attempts} attempts: {last_error}")
+
+
+def _atlas_get_bytes(
+    url: str,
+    *,
+    attempts: int = 4,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bytes:
+    """Download one HTTPS output with bounded GET retries."""
+    if urlparse(url).scheme != "https":
+        raise ValueError("Atlas output URL must use HTTPS")
+    last_error: Optional[Exception] = None
+    for attempt in range(attempts):
+        try:
+            req = url_request.Request(
+                url,
+                headers={"User-Agent": "gpt-image-gen/atlas-provider"},
+                method="GET",
+            )
+            with url_request.urlopen(req, timeout=300) as response:
+                return response.read()
+        except (OSError, url_error.URLError) as exc:
+            last_error = exc
+            if attempt + 1 >= attempts:
+                break
+            sleep_fn(float(2**attempt))
+    raise RuntimeError(f"Atlas output download failed after {attempts} attempts: {last_error}")
+
+
+def _atlas_post_json_once(
+    url: str,
+    *,
+    api_key: str,
+    payload: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Submit exactly one Atlas generation POST with no automatic retry."""
+    req = url_request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "gpt-image-gen/atlas-provider",
+        },
+        method="POST",
+    )
+    try:
+        with url_request.urlopen(req, timeout=60) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except url_error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:500]
+        raise RuntimeError(f"Atlas submit failed ({exc.code}): {detail}") from exc
+    if not isinstance(result, dict):
+        raise ValueError("Atlas submit returned a non-object response")
+    return result
+
+
+def _validate_atlas_payload(schema: Dict[str, Any], payload: Dict[str, Any]) -> None:
+    """Validate request fields and enums against the freshly fetched model schema."""
+    input_schema = schema.get("components", {}).get("schemas", {}).get("Input", {})
+    properties = input_schema.get("properties", {})
+    required = set(input_schema.get("required", []))
+    if not isinstance(properties, dict):
+        raise ValueError("Atlas model schema is missing Input.properties")
+
+    missing = sorted(required.difference(payload))
+    if missing:
+        raise ValueError(f"Atlas request is missing required fields: {', '.join(missing)}")
+
+    allowed = set(properties).union({"model"})
+    unknown = sorted(set(payload).difference(allowed))
+    if unknown:
+        raise ValueError(f"Atlas request contains unsupported fields: {', '.join(unknown)}")
+
+    for key, value in payload.items():
+        spec = properties.get(key)
+        if not isinstance(spec, dict):
+            continue
+        choices = spec.get("enum")
+        if isinstance(choices, list) and choices and value not in choices:
+            rendered = ", ".join(str(choice) for choice in choices)
+            raise ValueError(f"Atlas {key} must be one of: {rendered}")
+
+
+def _atlas_prediction_id(payload: Dict[str, Any]) -> str:
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise ValueError("Atlas submit response is missing data")
+    prediction_id = data.get("id") or data.get("prediction_id")
+    if not isinstance(prediction_id, str) or not prediction_id.strip():
+        raise ValueError("Atlas submit response is missing a prediction id")
+    return prediction_id.strip()
+
+
+def _atlas_output_urls(payload: Dict[str, Any]) -> List[str]:
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return []
+    raw = data.get("outputs") or data.get("output") or data.get("urls")
+    if isinstance(raw, str):
+        return [raw]
+    if isinstance(raw, list):
+        return [item for item in raw if isinstance(item, str) and item]
+    return []
+
+
+def _generate_via_atlas(
+    api_key: str,
+    *,
+    prompt: str,
+    model: str,
+    size: str,
+    quality: str,
+    fmt: str,
+    moderation: str,
+    output: Optional[str],
+    confirmed: bool,
+    poll_attempts: int = 20,
+    get_json: Optional[Callable[[str], Dict[str, Any]]] = None,
+    post_json: Optional[Callable[[str, Dict[str, Any]], Dict[str, Any]]] = None,
+    get_bytes: Optional[Callable[[str], bytes]] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> List[Path]:
+    """Generate once through Atlas, then poll the prediction with bounded GETs."""
+    auth_headers = {"Authorization": f"Bearer {api_key}"}
+    if get_json is None:
+        atlas_api_host = urlparse(ATLAS_API_BASE_URL).netloc
+
+        def get_json(url: str) -> Dict[str, Any]:
+            headers = auth_headers if urlparse(url).netloc == atlas_api_host else None
+            return _atlas_get_json(url, headers=headers)
+    if post_json is None:
+        post_json = lambda url, body: _atlas_post_json_once(
+            url, api_key=api_key, payload=body
+        )
+    if get_bytes is None:
+        get_bytes = _atlas_get_bytes
+
+    catalog = get_json(ATLAS_CATALOG_URL)
+    if not _atlas_response_ok(catalog):
+        raise RuntimeError(f"Atlas catalog returned code {catalog.get('code')}")
+    model_entry = _find_atlas_model(catalog, model)
+    schema_url = model_entry.get("schema") or model_entry.get("schema_url")
+    if not isinstance(schema_url, str) or urlparse(schema_url).scheme != "https":
+        raise ValueError("Atlas model catalog is missing an HTTPS schema URL")
+    schema = get_json(schema_url)
+
+    payload: Dict[str, Any] = {
+        "model": model,
+        "prompt": prompt,
+        "size": size,
+        "quality": quality,
+        "output_format": fmt,
+        "moderation": moderation,
+    }
+    _validate_atlas_payload(schema, payload)
+
+    unit_price = _atlas_unit_price(model_entry)
+    logger.warning(
+        "Atlas plan: model=%s size=%s quality=%s format=%s unit_price=%s",
+        model,
+        size,
+        quality,
+        fmt,
+        unit_price,
+    )
+    if not confirmed:
+        raise AtlasConfirmationRequired(
+            "Atlas generation is billable. Review the live plan above and rerun with --yes."
+        )
+
+    submitted = post_json(f"{ATLAS_API_BASE_URL}/model/generateImage", payload)
+    if not _atlas_response_ok(submitted):
+        raise RuntimeError(f"Atlas submit returned code {submitted.get('code')}")
+    prediction_id = _atlas_prediction_id(submitted)
+
+    completed: Optional[Dict[str, Any]] = None
+    for attempt in range(poll_attempts):
+        prediction = get_json(f"{ATLAS_API_BASE_URL}/model/prediction/{prediction_id}")
+        if not _atlas_response_ok(prediction):
+            raise RuntimeError(f"Atlas prediction returned code {prediction.get('code')}")
+        data = prediction.get("data")
+        status = str(data.get("status", "")).lower() if isinstance(data, dict) else ""
+        if status in ATLAS_SUCCESS_STATUSES:
+            completed = prediction
+            break
+        if status in ATLAS_FAILURE_STATUSES:
+            detail = data.get("error") if isinstance(data, dict) else None
+            raise RuntimeError(f"Atlas prediction {status}: {detail or 'no detail'}")
+        if attempt + 1 < poll_attempts:
+            sleep_fn(float(min(2**attempt, 8)))
+    if completed is None:
+        raise TimeoutError(f"Atlas prediction did not finish after {poll_attempts} polls")
+
+    urls = _atlas_output_urls(completed)
+    if not urls:
+        raise ValueError("Atlas prediction completed without output URLs")
+    raw = get_bytes(urls[0])
+    out = make_output_path(prompt, output=output, fmt=fmt)
+    _save_response_image(raw, out)
+    _save_prompt_sidecar(
+        out,
+        provider="atlas",
+        prompt=prompt,
+        model=model,
+        size=size,
+        quality=quality,
+        n=1,
+        fmt=fmt,
+        moderation=moderation,
+    )
+    return [out]
 
 # ──────────────────────────────────────────────
 # Codex backend (ChatGPT/Codex OAuth → Responses API)
@@ -435,6 +732,7 @@ def _save_response_image(raw: bytes, output_path: Path) -> Path:
 def _save_prompt_sidecar(
     image_path: Path,
     *,
+    provider: str = "openai",
     prompt: str,
     model: str,
     size: str,
@@ -455,6 +753,7 @@ def _save_prompt_sidecar(
         f"# GPT Image 2 — Prompt Sidecar",
         f"# Generated: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
         f"",
+        f"provider: {provider}",
         f"prompt: {prompt}",
         f"model: {model}",
         f"size: {size}",
@@ -640,7 +939,7 @@ def generate(
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="gpt-image",
-        description="GPT Image 2 — text-to-image, reference edit, and inpainting via OpenAI API.",
+        description="GPT Image 2 — image generation via OpenAI or optional Atlas provider.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""\
 Exit codes: 0=success, 1=API error, 2=bad arguments
@@ -651,6 +950,7 @@ Examples:
   %(prog)s -p "replace sky with aurora" -i photo.jpg -m sky_mask.png
   %(prog)s -p "collab poster" -i cat.png -i logo.png -f out.png
   %(prog)s -p "..." --size 2k --quality high --format jpeg --compression 85
+  %(prog)s --provider atlas -p "a cat astronaut" --quality medium --yes
 """,
     )
 
@@ -667,8 +967,10 @@ Examples:
     p.add_argument("-n", "--n", type=int, default=1, help="Number of images to generate (default: 1)")
 
     # ── Quality & size ──
-    p.add_argument("--model", default=API_MODEL,
-                   help=f"Model ID (default: {API_MODEL})")
+    p.add_argument("--provider", choices=["openai", "atlas"], default="openai",
+                   help="Generation provider (default: openai)")
+    p.add_argument("--model",
+                   help="Model ID (default depends on provider)")
     p.add_argument("--quality", "-q", choices=sorted(QUALITIES), default=DEFAULT_QUALITY,
                    help=f"Output quality (default: {DEFAULT_QUALITY})")
     p.add_argument("--size", "-s", default=DEFAULT_SIZE,
@@ -689,7 +991,9 @@ Examples:
     # ── Advanced ──
     p.add_argument("--input-fidelity", choices=["low", "high"],
                    help="Input fidelity for edits (auto-stripped for gpt-image-2)")
-    p.add_argument("--api-key", help="Override OpenAI API key")
+    p.add_argument("--api-key", help="Override the selected provider's API key")
+    p.add_argument("--yes", action="store_true",
+                   help="Confirm the live Atlas price plan and submit one billable request")
 
     # ── Output control ──
     p.add_argument("--json", action="store_true", help="Output results as JSON")
@@ -716,16 +1020,29 @@ def main() -> None:
         logger.error("--n must be >= 1")
         sys.exit(2)
 
+    model = args.model or (
+        os.environ.get("ATLASCLOUD_IMAGE_MODEL", ATLAS_API_MODEL)
+        if args.provider == "atlas"
+        else API_MODEL
+    )
+
     # ── Resolve auth ──
-    api_key = args.api_key or resolve_api_key()
+    if args.provider == "atlas":
+        _load_dotenv()
+        api_key = args.api_key or os.environ.get("ATLASCLOUD_API_KEY", "").strip()
+    else:
+        api_key = args.api_key or resolve_api_key()
     if not api_key:
-        logger.error(
-            "No API key found. Options:\n"
-            "  • export OPENAI_API_KEY=...\n"
-            "  • Create ~/.env with OPENAI_API_KEY=...\n"
-            "  • Run `hermes auth codex` or set up ~/.pi/agent/auth.json\n"
-            "  • Pass --api-key"
-        )
+        if args.provider == "atlas":
+            logger.error("No Atlas API key found. Set ATLASCLOUD_API_KEY or pass --api-key")
+        else:
+            logger.error(
+                "No API key found. Options:\n"
+                "  • export OPENAI_API_KEY=...\n"
+                "  • Create ~/.env with OPENAI_API_KEY=...\n"
+                "  • Run `hermes auth codex` or set up ~/.pi/agent/auth.json\n"
+                "  • Pass --api-key"
+            )
         sys.exit(2)
 
     # ── Parse size ──
@@ -736,7 +1053,18 @@ def main() -> None:
         sys.exit(2)
 
     # ── Generate ──
-    use_codex = _is_codex_token(api_key)
+    if args.provider == "atlas":
+        if args.images or args.mask:
+            logger.error("Atlas provider currently supports text-to-image only")
+            sys.exit(2)
+        if args.n != 1:
+            logger.error("Atlas provider currently supports exactly one image per request")
+            sys.exit(2)
+        if args.format not in ("png", "jpeg"):
+            logger.error("Atlas provider supports png or jpeg output")
+            sys.exit(2)
+
+    use_codex = args.provider == "openai" and _is_codex_token(api_key)
     # Codex backend does not support mask inpainting
     if use_codex and args.mask:
         logger.error("Codex backend does not support --mask inpainting")
@@ -748,12 +1076,24 @@ def main() -> None:
 
     # Strip input_fidelity for gpt-image-2 (non-Codex path only)
     input_fidelity = args.input_fidelity
-    if input_fidelity and _model_rejects_input_fidelity(args.model):
+    if input_fidelity and _model_rejects_input_fidelity(model):
         logger.debug("input_fidelity stripped (gpt-image-2 rejects it)")
         input_fidelity = None
 
     try:
-        if use_codex:
+        if args.provider == "atlas":
+            saved = _generate_via_atlas(
+                api_key,
+                prompt=args.prompt,
+                model=model,
+                size=size,
+                quality=args.quality,
+                fmt=args.format,
+                moderation=args.moderation,
+                output=args.output,
+                confirmed=args.yes,
+            )
+        elif use_codex:
             saved = _generate_via_codex(
                 api_key,
                 prompt=args.prompt,
@@ -768,7 +1108,7 @@ def main() -> None:
             saved = generate(
                 client,
                 prompt=args.prompt,
-                model=args.model,
+                model=model,
                 size=size,
                 quality=args.quality,
                 images=args.images,
@@ -780,6 +1120,9 @@ def main() -> None:
                 compression=args.compression,
                 input_fidelity=input_fidelity,
             )
+    except AtlasConfirmationRequired as e:
+        logger.error("%s", e)
+        sys.exit(2)
     except Exception as e:
         logger.error("Generation failed: %s", e)
         sys.exit(1)
@@ -788,7 +1131,8 @@ def main() -> None:
     if args.json:
         result = {
             "success": True,
-            "model": args.model,
+            "provider": args.provider,
+            "model": model,
             "prompt": args.prompt,
             "size": size,
             "quality": args.quality,
@@ -804,7 +1148,10 @@ def main() -> None:
         for p in saved:
             print(p)
         print("── PARAMS ──")
-        print(f"model={args.model} size={size} quality={args.quality} format={args.format}")
+        print(
+            f"provider={args.provider} model={model} size={size} "
+            f"quality={args.quality} format={args.format}"
+        )
 
     sys.exit(0)
 
